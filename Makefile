@@ -2,10 +2,10 @@
 
 build:
 	go generate
-	go build -o tcp-tracer main.go
+	go build -o tcp-tracer .
 
 clean:
-	rm -f tcp-tracer tracer_bpfel.go tracer_bpfel.o
+	rm -f tcp-tracer bpf_*.go bpf_*.o
 
 run: build
 	sudo ./tcp-tracer

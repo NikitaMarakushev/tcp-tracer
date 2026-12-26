@@ -16,7 +16,7 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 )
 
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cflags "-g -O2" -target amd64 tracer tracer.c
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target amd64 bpf tracer.c -- -g -O2 -D__TARGET_ARCH_x86
 
 type event struct {
 	PID   uint32
@@ -33,8 +33,8 @@ func main() {
 		log.Fatalf("removing memlock: %v", err)
 	}
 
-	objs := tracerObjects{}
-	if err := loadTracerObjects(&objs, nil); err != nil {
+	objs := bpfObjects{}
+	if err := loadBpfObjects(&objs, nil); err != nil {
 		log.Fatalf("loading objects: %v", err)
 	}
 	defer objs.Close()
