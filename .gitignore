@@ -1,0 +1,16 @@
+tcp-tracer
+*.o
+
+*_bpfel.go
+*_bpfeb.go
+
+go.sum
+
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+.DS_Store
+Thumbs.db
