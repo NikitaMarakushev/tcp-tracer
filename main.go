@@ -19,13 +19,15 @@ import (
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target amd64 bpf tracer.c -- -g -O2 -D__TARGET_ARCH_x86
 
 type event struct {
-	PID   uint32
-	UID   uint32
-	Comm  [16]byte
-	SAddr uint32
-	DAddr uint32
-	SPort uint16
-	DPort uint16
+	PID        uint32
+	UID        uint32
+	Comm       [16]byte
+	SAddr      uint32
+	DAddr      uint32
+	SPort      uint16
+	DPort      uint16
+	DurationNs uint64
+	EventType  uint8
 }
 
 func main() {
@@ -39,11 +41,17 @@ func main() {
 	}
 	defer objs.Close()
 
-	kp, err := link.Kprobe("tcp_v4_connect", objs.TcpV4ConnectEntry, nil)
+	kpConnect, err := link.Kprobe("tcp_v4_connect", objs.TcpV4ConnectEntry, nil)
 	if err != nil {
-		log.Fatalf("attaching kprobe: %v", err)
+		log.Fatalf("attaching kprobe tcp_v4_connect: %v", err)
 	}
-	defer kp.Close()
+	defer kpConnect.Close()
+
+	kpClose, err := link.Kprobe("tcp_close", objs.TcpCloseEntry, nil)
+	if err != nil {
+		log.Fatalf("attaching kprobe tcp_close: %v", err)
+	}
+	defer kpClose.Close()
 
 	rd, err := ringbuf.NewReader(objs.Events)
 	if err != nil {
@@ -57,7 +65,7 @@ func main() {
 	}()
 
 	fmt.Println("Tracing TCP connections... Press Ctrl+C to exit.")
-	fmt.Printf("%-8s %-16s %-22s %-22s\n", "PID", "COMM", "SRC", "DST")
+	fmt.Printf("%-8s %-16s %-8s %-22s %-22s %-12s\n", "PID", "COMM", "EVENT", "SRC", "DST", "DURATION")
 
 	var ev event
 	for {
@@ -89,10 +97,22 @@ func main() {
 		)
 
 		comm := string(bytes.TrimRight(ev.Comm[:], "\x00"))
-		fmt.Printf("%-8d %-16s %-8s:%-5d -> %-8s:%-5d\n",
-			ev.PID, comm,
-			srcIP, ev.SPort,
-			dstIP, ev.DPort,
+		eventType := "CONNECT"
+		if ev.EventType == 1 {
+			eventType = "CLOSE"
+		}
+
+		duration := ""
+		if ev.DurationNs > 0 {
+			durationMs := float64(ev.DurationNs) / 1e6
+			duration = fmt.Sprintf("%.2f ms", durationMs)
+		}
+
+		fmt.Printf("%-8d %-16s %-8s %-22s %-22s %-12s\n",
+			ev.PID, comm, eventType,
+			fmt.Sprintf("%s:%d", srcIP, ev.SPort),
+			fmt.Sprintf("%s:%d", dstIP, ev.DPort),
+			duration,
 		)
 	}
 }
