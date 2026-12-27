@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/signal"
 	"sort"
-	"sync"
 	"syscall"
 	"time"
 
@@ -23,57 +22,30 @@ import (
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target amd64 bpf tracer.c -- -g -O2 -D__TARGET_ARCH_x86
 
 type event struct {
-	PID        uint32
-	UID        uint32
-	Comm       [16]byte
-	SAddr      uint32
-	DAddr      uint32
-	SPort      uint16
-	DPort      uint16
-	_          [4]byte
-	DurationNs uint64
-	EventType  uint8
-	_          [7]byte
+	DurationNs    uint64
+	BytesAcked    uint64
+	BytesReceived uint64
+	PID           uint32
+	UID           uint32
+	SAddr         uint32
+	DAddr         uint32
+	SRTTUs        uint32
+	Cwnd          uint32
+	TotalRetrans  uint32
+	SPort         uint16
+	DPort         uint16
+	EventType     uint8
+	Comm          [16]byte
 }
 
-type connKey struct {
-	PID   uint32
-	Comm  string
-	SAddr string
-	SPort uint16
-	DAddr string
-	DPort uint16
-}
+const (
+	evConnect = iota
+	evClose
+	evRetrans
+	evFailed
+)
 
-func (k connKey) String() string {
-	return fmt.Sprintf("%d/%s %s:%d -> %s:%d", k.PID, k.Comm, k.SAddr, k.SPort, k.DAddr, k.DPort)
-}
-
-type Aggregator struct {
-	mu       sync.Mutex
-	counters map[connKey]uint64
-}
-
-func NewAggregator() *Aggregator {
-	return &Aggregator{counters: make(map[connKey]uint64)}
-}
-
-func (a *Aggregator) Record(k connKey) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.counters[k]++
-}
-
-func (a *Aggregator) SnapshotAndReset() map[connKey]uint64 {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	snapshot := make(map[connKey]uint64, len(a.counters))
-	for k, v := range a.counters {
-		snapshot[k] = v
-	}
-	a.counters = make(map[connKey]uint64)
-	return snapshot
-}
+var eventNames = []string{"CONNECT", "CLOSE", "RETRANS", "FAILED"}
 
 func main() {
 	targetPID := flag.Uint("pid", 0, "trace only this PID")
@@ -89,16 +61,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("loading spec: %v", err)
 	}
-
 	if *targetPID > 0 {
 		if err := spec.Variables["target_pid"].Set(uint32(*targetPID)); err != nil {
 			log.Fatalf("setting target_pid: %v", err)
 		}
 	}
 	if *targetComm != "" {
-		var commBytes [16]byte
-		copy(commBytes[:], *targetComm)
-		if err := spec.Variables["target_comm"].Set(commBytes); err != nil {
+		var comm [16]byte
+		copy(comm[:15], *targetComm)
+		if err := spec.Variables["target_comm"].Set(comm); err != nil {
 			log.Fatalf("setting target_comm: %v", err)
 		}
 	}
@@ -109,28 +80,17 @@ func main() {
 	}
 	defer objs.Close()
 
-	kpConnectEntry, err := link.Kprobe("tcp_v4_connect", objs.TraceTcpV4ConnectEntry, nil)
+	state, err := link.AttachTracing(link.TracingOptions{Program: objs.TraceSetState})
 	if err != nil {
-		log.Fatalf("attaching kprobe tcp_v4_connect: %v", err)
+		log.Fatalf("attaching inet_sock_set_state: %v", err)
 	}
-	defer kpConnectEntry.Close()
+	defer state.Close()
 
-	kpConnectExit, err := link.Kretprobe("tcp_v4_connect", objs.TraceTcpV4ConnectExit, nil)
+	retrans, err := link.AttachTracing(link.TracingOptions{Program: objs.TraceTcpRetransmitSkb})
 	if err != nil {
-		log.Fatalf("attaching kretprobe tcp_v4_connect: %v", err)
+		log.Fatalf("attaching tcp_retransmit_skb: %v", err)
 	}
-	defer kpConnectExit.Close()
-
-	tpRetrans, err := link.AttachTracing(link.TracingOptions{
-		Program: objs.TraceTcpRetransmitSkb,
-	})
-	defer tpRetrans.Close()
-
-	kpClose, err := link.Kprobe("tcp_close", objs.TraceTcpClose, nil)
-	if err != nil {
-		log.Fatalf("attaching kprobe tcp_close: %v", err)
-	}
-	defer kpClose.Close()
+	defer retrans.Close()
 
 	rd, err := ringbuf.NewReader(objs.Events)
 	if err != nil {
@@ -138,100 +98,92 @@ func main() {
 	}
 	defer rd.Close()
 
-	agg := NewAggregator()
-
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
-		ticker := time.NewTicker(*statsInterval)
-		defer ticker.Stop()
-		for range ticker.C {
-			printRetransmitStats(agg)
-		}
-	}()
-
-	go func() {
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 		<-sig
 		rd.Close()
 	}()
 
-	fmt.Println("Tracing TCP connections and retransmits... Press Ctrl+C to exit.")
-	if *targetPID > 0 {
-		fmt.Printf("Filter: PID %d\n", *targetPID)
-	}
-	if *targetComm != "" {
-		fmt.Printf("Filter: comm %s\n", *targetComm)
-	}
-	fmt.Printf("%-8s %-16s %-8s %-22s %-22s %-12s\n", "PID", "COMM", "EVENT", "SRC", "DST", "DURATION")
+	fmt.Println("Tracing TCP connections... Press Ctrl+C to exit.")
+	fmt.Printf("%-8s %-6s %-16s %-8s %-22s %-22s %10s %9s %5s %7s %10s %10s\n",
+		"PID", "UID", "COMM", "EVENT", "SRC", "DST", "TIME(ms)", "RTT(ms)", "CWND", "RETR", "TX(B)", "RX(B)")
 
-	var ev event
-	for {
-		record, err := rd.Read()
-		if err != nil {
+	events := make(chan event, 1024)
+	go func() {
+		defer close(events)
+		for {
+			record, err := rd.Read()
 			if errors.Is(err, ringbuf.ErrClosed) {
-				break
+				return
 			}
-			log.Printf("reading from reader: %v", err)
-			continue
-		}
-
-		if err := binary.Read(bytes.NewBuffer(record.RawSample), binary.LittleEndian, &ev); err != nil {
-			log.Printf("parsing event: %v", err)
-			continue
-		}
-
-		srcIP := uint32ToIPv4(ev.SAddr)
-		dstIP := uint32ToIPv4(ev.DAddr)
-		comm := string(bytes.TrimRight(ev.Comm[:], "\x00"))
-
-		key := connKey{PID: ev.PID, Comm: comm, SAddr: srcIP.String(), SPort: ev.SPort, DAddr: dstIP.String(), DPort: ev.DPort}
-
-		switch ev.EventType {
-		case 0: // CONNECT
-			fmt.Printf("%-8d %-16s %-8s %-22s %-22s %-12s\n", ev.PID, comm, "CONNECT", fmt.Sprintf("%s:%d", srcIP, ev.SPort), fmt.Sprintf("%s:%d", dstIP, ev.DPort), "")
-		case 1: // CLOSE
-			duration := ""
-			if ev.DurationNs > 0 {
-				duration = fmt.Sprintf("%.2f ms", float64(ev.DurationNs)/1e6)
+			if err != nil {
+				log.Printf("reading ringbuf: %v", err)
+				continue
 			}
-			fmt.Printf("%-8d %-16s %-8s %-22s %-22s %-12s\n", ev.PID, comm, "CLOSE", fmt.Sprintf("%s:%d", srcIP, ev.SPort), fmt.Sprintf("%s:%d", dstIP, ev.DPort), duration)
-		case 2: // RETRANSMIT
-			agg.Record(key)
-			fmt.Printf("%-8d %-16s \033[33m%-8s\033[0m %-22s %-22s %-12s\n", ev.PID, comm, "RETRANS", fmt.Sprintf("%s:%d", srcIP, ev.SPort), fmt.Sprintf("%s:%d", dstIP, ev.DPort), "")
+			var ev event
+			if err := binary.Read(bytes.NewReader(record.RawSample), binary.LittleEndian, &ev); err != nil {
+				log.Printf("parsing event: %v", err)
+				continue
+			}
+			events <- ev
+		}
+	}()
+
+	ticker := time.NewTicker(*statsInterval)
+	defer ticker.Stop()
+	retransmits := map[string]int{}
+	var lastLost uint64
+
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+			comm := string(bytes.TrimRight(ev.Comm[:], "\x00"))
+			src := fmt.Sprintf("%s:%d", ipv4(ev.SAddr), ev.SPort)
+			dst := fmt.Sprintf("%s:%d", ipv4(ev.DAddr), ev.DPort)
+			if ev.EventType == evRetrans {
+				retransmits[fmt.Sprintf("%d/%s %s -> %s", ev.PID, comm, src, dst)]++
+			}
+			fmt.Printf("%-8d %-6d %-16s %-8s %-22s %-22s %10.2f %9.2f %5d %7d %10d %10d\n",
+				ev.PID, ev.UID, comm, eventNames[ev.EventType], src, dst,
+				float64(ev.DurationNs)/1e6, float64(ev.SRTTUs)/1e3,
+				ev.Cwnd, ev.TotalRetrans, ev.BytesAcked, ev.BytesReceived)
+
+		case <-ticker.C:
+			printStats(retransmits)
+			retransmits = map[string]int{}
+
+			var lost uint64
+			if err := objs.LostEvents.Get(&lost); err != nil {
+				log.Printf("reading lost_events: %v", err)
+			} else if lost > lastLost {
+				log.Printf("lost events: %d (total %d)", lost-lastLost, lost)
+				lastLost = lost
+			}
 		}
 	}
 }
 
-func printRetransmitStats(agg *Aggregator) {
-	snapshot := agg.SnapshotAndReset()
-	if len(snapshot) == 0 {
+func printStats(counts map[string]int) {
+	if len(counts) == 0 {
 		return
 	}
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return counts[keys[i]] > counts[keys[j]] })
 
-	type entry struct {
-		key   connKey
-		count uint64
-	}
-	entries := make([]entry, 0, len(snapshot))
-	for k, v := range snapshot {
-		entries = append(entries, entry{k, v})
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].count > entries[j].count
-	})
-
-	fmt.Println("\n\033[1m=== TCP Retransmit Stats (last interval) ===\033[0m")
-	fmt.Printf("%-10s %s\n", "COUNT", "CONNECTION")
-	topN := 10
-	if len(entries) < topN {
-		topN = len(entries)
-	}
-	for i := 0; i < topN; i++ {
-		fmt.Printf("%-10d %s\n", entries[i].count, entries[i].key.String())
+	fmt.Println("\n=== TCP Retransmit Stats (last interval) ===")
+	for _, k := range keys[:min(10, len(keys))] {
+		fmt.Printf("%-8d %s\n", counts[k], k)
 	}
 	fmt.Println()
 }
 
-func uint32ToIPv4(n uint32) net.IP {
+func ipv4(n uint32) net.IP {
 	return net.IPv4(byte(n), byte(n>>8), byte(n>>16), byte(n>>24))
 }
