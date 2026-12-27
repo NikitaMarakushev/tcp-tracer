@@ -30,8 +30,10 @@ type event struct {
 	DAddr      uint32
 	SPort      uint16
 	DPort      uint16
+	_          [4]byte
 	DurationNs uint64
 	EventType  uint8
+	_          [7]byte
 }
 
 type connKey struct {
@@ -119,11 +121,10 @@ func main() {
 	}
 	defer kpConnectExit.Close()
 
-	kpRetrans, err := link.Kprobe("tcp_retransmit_skb", objs.TraceTcpRetransmitSkb, nil)
-	if err != nil {
-		log.Fatalf("attaching kprobe tcp_retransmit_skb: %v", err)
-	}
-	defer kpRetrans.Close()
+	tpRetrans, err := link.AttachTracing(link.TracingOptions{
+		Program: objs.TraceTcpRetransmitSkb,
+	})
+	defer tpRetrans.Close()
 
 	kpClose, err := link.Kprobe("tcp_close", objs.TraceTcpClose, nil)
 	if err != nil {

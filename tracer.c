@@ -73,7 +73,7 @@ int BPF_KPROBE(trace_tcp_v4_connect_entry, struct sock *sk) {
 
 SEC("kretprobe/tcp_v4_connect")
 int BPF_KRETPROBE(trace_tcp_v4_connect_exit, int ret) {
-    if (ret != 0) return 0;
+    if (ret < 0 && ret != -115) return 0;
     
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     struct sock **skp = bpf_map_lookup_elem(&connect_args, &pid_tgid);
@@ -111,9 +111,8 @@ int BPF_KRETPROBE(trace_tcp_v4_connect_exit, int ret) {
     bpf_ringbuf_submit(e, 0);
     return 0;
 }
-
-SEC("kprobe/tcp_retransmit_skb")
-int BPF_KPROBE(trace_tcp_retransmit_skb, struct sock *sk, struct sk_buff *skb) {
+SEC("tp_btf/tcp_retransmit_skb")
+int BPF_PROG(trace_tcp_retransmit_skb, const struct sock *sk, const struct sk_buff *skb) {
     __u64 sock_ptr = (__u64)sk;
     struct conn_info *info = bpf_map_lookup_elem(&conn_info_map, &sock_ptr);
     if (!info) return 0;
