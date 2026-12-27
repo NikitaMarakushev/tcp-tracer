@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"net"
@@ -31,19 +32,43 @@ type event struct {
 }
 
 func main() {
+	targetPID := flag.Uint("pid", 0, "trace only this PID")
+	targetComm := flag.String("comm", "", "trace only processes with this name")
+	flag.Parse()
+
 	if err := rlimit.RemoveMemlock(); err != nil {
 		log.Fatalf("removing memlock: %v", err)
 	}
 
+	spec, err := loadBpf()
+	if err != nil {
+		log.Fatalf("loading spec: %v", err)
+	}
+
+	// Устанавливаем const volatile переменные через новый API
+	if *targetPID > 0 {
+		if err := spec.Variables["target_pid"].Set(uint32(*targetPID)); err != nil {
+			log.Fatalf("setting target_pid: %v", err)
+		}
+	}
+
+	if *targetComm != "" {
+		var commBytes [16]byte
+		copy(commBytes[:], *targetComm)
+		if err := spec.Variables["target_comm"].Set(commBytes); err != nil {
+			log.Fatalf("setting target_comm: %v", err)
+		}
+	}
+
 	objs := bpfObjects{}
-	if err := loadBpfObjects(&objs, nil); err != nil {
+	if err := spec.LoadAndAssign(&objs, nil); err != nil {
 		log.Fatalf("loading objects: %v", err)
 	}
 	defer objs.Close()
 
-	kpConnect, err := link.Kprobe("tcp_v4_connect", objs.TcpV4ConnectEntry, nil)
+	kpConnect, err := link.Kretprobe("tcp_v4_connect", objs.TcpV4ConnectExit, nil)
 	if err != nil {
-		log.Fatalf("attaching kprobe tcp_v4_connect: %v", err)
+		log.Fatalf("attaching kretprobe tcp_v4_connect: %v", err)
 	}
 	defer kpConnect.Close()
 
@@ -65,6 +90,12 @@ func main() {
 	}()
 
 	fmt.Println("Tracing TCP connections... Press Ctrl+C to exit.")
+	if *targetPID > 0 {
+		fmt.Printf("Filter: PID %d\n", *targetPID)
+	}
+	if *targetComm != "" {
+		fmt.Printf("Filter: comm %s\n", *targetComm)
+	}
 	fmt.Printf("%-8s %-16s %-8s %-22s %-22s %-12s\n", "PID", "COMM", "EVENT", "SRC", "DST", "DURATION")
 
 	var ev event

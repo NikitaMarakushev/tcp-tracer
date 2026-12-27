@@ -7,6 +7,9 @@
 
 char LICENSE[] SEC("license") = "GPL";
 
+const volatile __u32 target_pid = 0;
+const volatile char target_comm[16] = {};
+
 struct event {
     __u32 pid;
     __u32 uid;
@@ -31,8 +34,38 @@ struct {
     __type(value, __u64);
 } conn_start SEC(".maps");
 
-SEC("kprobe/tcp_v4_connect")
-int BPF_KPROBE(tcp_v4_connect_entry, struct sock *sk) {
+static __always_inline bool should_trace(void) {
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u32 pid = pid_tgid >> 32;
+    
+    if (target_pid && pid != target_pid)
+        return false;
+    
+    if (target_comm[0]) {
+        char comm[16];
+        bpf_get_current_comm(&comm, sizeof(comm));
+        
+        for (int i = 0; i < 16; i++) {
+            if (comm[i] != target_comm[i])
+                return false;
+            if (comm[i] == '\0')
+                break;
+        }
+    }
+    
+    return true;
+}
+
+SEC("kretprobe/tcp_v4_connect")
+int BPF_KRETPROBE(tcp_v4_connect_exit, int ret) {
+    if (ret != 0)
+        return 0;
+    
+    if (!should_trace())
+        return 0;
+    
+    struct sock *sk = (struct sock *)PT_REGS_PARM1(ctx);
+    
     struct event *e;
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tgid >> 32;
@@ -65,6 +98,9 @@ int BPF_KPROBE(tcp_v4_connect_entry, struct sock *sk) {
 
 SEC("kprobe/tcp_close")
 int BPF_KPROBE(tcp_close_entry, struct sock *sk) {
+    if (!should_trace())
+        return 0;
+    
     struct event *e;
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tgid >> 32;
