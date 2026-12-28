@@ -45,7 +45,7 @@ const (
 	evFailed
 )
 
-var eventNames = []string{"CONNECT", "CLOSE", "RETRANS", "FAILED"}
+var eventNames = []string{"CONNECT", "CLOSE", "RETRANS", "FAILED", "ACCEPT"}
 
 func main() {
 	targetPID := flag.Uint("pid", 0, "trace only this PID")
@@ -97,6 +97,12 @@ func main() {
 		log.Fatalf("creating ringbuf reader: %v", err)
 	}
 	defer rd.Close()
+
+	accept, err := link.Kretprobe("inet_csk_accept", objs.TraceAccept, nil)
+	if err != nil {
+		log.Fatalf("attaching inet_csk_accept: %v", err)
+	}
+	defer accept.Close()
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

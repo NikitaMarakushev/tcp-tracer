@@ -15,7 +15,7 @@ const volatile char target_comm[16] = {};
 
 __u64 lost_events = 0;
 
-enum { EV_CONNECT, EV_CLOSE, EV_RETRANS, EV_FAILED };
+enum { EV_CONNECT, EV_CLOSE, EV_RETRANS, EV_FAILED, EV_ACCEPT };
 
 struct event {
     __u64 duration_ns;
@@ -110,9 +110,15 @@ static __always_inline void emit(const struct sock *sk, const struct conn_info *
     bpf_ringbuf_submit(e, 0);
 }
 
+static __always_inline bool is_ipv4(const struct sock *sk) {
+    __u16 family = BPF_CORE_READ(sk, __sk_common.skc_family);
+    if (family == AF_INET) return true;
+    return family == 10 && BPF_CORE_READ(sk, __sk_common.skc_daddr) != 0;
+}
+
 SEC("tp_btf/inet_sock_set_state")
 int BPF_PROG(trace_set_state, const struct sock *sk, const int oldstate, const int newstate) {
-    if (BPF_CORE_READ(sk, __sk_common.skc_family) != AF_INET) return 0;
+    if (!is_ipv4(sk)) return 0;
     if (BPF_CORE_READ(sk, sk_protocol) != IPPROTO_TCP) return 0;
 
     __u64 key = (__u64)sk;
@@ -151,5 +157,22 @@ int BPF_PROG(trace_tcp_retransmit_skb, const struct sock *sk, const struct sk_bu
 
     save_addrs(info, sk);
     emit(sk, info, EV_RETRANS);
+    return 0;
+}
+
+SEC("kretprobe/inet_csk_accept")
+int BPF_KRETPROBE(trace_accept, struct sock *sk) {
+    if (!sk || !is_ipv4(sk) || !should_trace()) return 0;
+
+    __u64 key = (__u64)sk;
+    struct conn_info info = {};
+    info.start_ns = bpf_ktime_get_ns();
+    info.pid = bpf_get_current_pid_tgid() >> 32;
+    info.uid = bpf_get_current_uid_gid();
+    bpf_get_current_comm(&info.comm, sizeof(info.comm));
+    save_addrs(&info, sk);
+
+    bpf_map_update_elem(&conn_info_map, &key, &info, BPF_ANY);
+    emit(sk, &info, EV_ACCEPT);
     return 0;
 }
