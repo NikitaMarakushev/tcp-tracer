@@ -163,6 +163,7 @@ int BPF_PROG(trace_tcp_retransmit_skb, const struct sock *sk, const struct sk_bu
 SEC("kretprobe/inet_csk_accept")
 int BPF_KRETPROBE(trace_accept, struct sock *sk) {
     if (!sk || !is_ipv4(sk) || !should_trace()) return 0;
+    if (BPF_CORE_READ(sk, __sk_common.skc_state) == TCP_CLOSE) return 0;
 
     __u64 key = (__u64)sk;
     struct conn_info info = {};
